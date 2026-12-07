@@ -1,5 +1,0 @@
-Flask
-gunicorn
-psycopg[binary]
-pycountry
-geoip2
