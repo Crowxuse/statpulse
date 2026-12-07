@@ -318,34 +318,6 @@ def home():
                            name="token"
                            value="{{ token }}">
 
-                    <label>Country</label>
-
-                    <select name="country" id="country">
-
-                        <option value="">
-                            Prefer not to share
-                        </option>
-
-                        {% for code, name in countries %}
-
-                        <option value="{{ code }}">
-                            {{ name }}
-                        </option>
-
-                        {% endfor %}
-
-                    </select>
-
-                    <label>County / Region</label>
-
-                    <select name="region" id="region">
-
-                        <option value="">
-                            Prefer not to share
-                        </option>
-
-                    </select>
-
                     <p>
 
                         <label>
@@ -381,36 +353,6 @@ def home():
             </div>
 
         </div>
-
-        <script>
-
-            const regions = {{ regions | tojson }};
-
-            const country =
-                document.getElementById("country");
-
-            const region =
-                document.getElementById("region");
-
-            country.addEventListener("change", () => {
-
-                region.replaceChildren(
-                    new Option("Prefer not to share", "")
-                );
-
-                for (
-                    const value of
-                    regions[country.value] || []
-                ) {
-
-                    region.add(new Option(value, value));
-
-                }
-
-            });
-
-        </script>
-
         </body>
         </html>
         """,
@@ -431,6 +373,32 @@ def home():
 # RECORD ANONYMOUS STATISTICS
 # =====================================
 
+def detect_location():
+    import geoip2.database
+
+    ip = request.headers.get("CF-Connecting-IP")
+
+    if not ip:
+        return "Unknown", "Unknown"
+
+    try:
+        with geoip2.database.Reader(
+            "locations.mmdb"
+        ) as reader:
+
+            result = reader.city(ip)
+
+            country = result.country.name or "Unknown"
+
+            region = (
+                result.subdivisions.most_specific.name
+                or "Unknown"
+            )
+
+            return country, region
+
+    except Exception:
+        return "Unknown", "Unknown"
 @app.route("/record", methods=["POST"])
 def record():
 
@@ -452,17 +420,9 @@ def record():
     if not opened:
         abort(400)
 
-    opened = datetime.fromisoformat(opened)
-
+    opened = datetime.fromisoformat(opened) 
     device, system = detect_device()
-
-    code = request.form.get("country", "")
-    region = request.form.get("region", "")
-
-    country = COUNTRIES.get(code, "Not shared")
-
-    if region not in REGIONS.get(code, []):
-        region = "Not shared"
+    country, region = detect_location()
 
     with connect() as db:
 
