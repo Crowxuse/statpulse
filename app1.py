@@ -1,7 +1,9 @@
 
 import os
+import re
 import hmac
 import secrets
+from pathlib import Path
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -27,6 +29,8 @@ app.config.update(
 )
 
 DUBLIN = ZoneInfo("Europe/Dublin")
+LOCATION_DB = Path(__file__).with_name("locations.mmdb")
+
 
 # =====================================
 # DATABASE
@@ -38,6 +42,8 @@ def connect():
 
 def initialize(db):
 
+    db.execute("SELECT pg_advisory_xact_lock(9284215)")
+
     db.execute("""
         CREATE TABLE IF NOT EXISTS statistics (
             opened_hour TIMESTAMPTZ NOT NULL,
@@ -45,6 +51,7 @@ def initialize(db):
             operating_system TEXT NOT NULL,
             country TEXT NOT NULL,
             region TEXT NOT NULL,
+            routing_key TEXT NOT NULL DEFAULT 'Not shared',
             visits INTEGER NOT NULL DEFAULT 1,
 
             PRIMARY KEY (
@@ -52,10 +59,45 @@ def initialize(db):
                 device,
                 operating_system,
                 country,
-                region
+                region,
+                routing_key
             )
         )
     """)
+
+    # Upgrade existing database without deleting visits.
+
+    pk = db.execute("""
+        SELECT pg_get_constraintdef(oid)
+        FROM pg_constraint
+        WHERE conrelid = 'statistics'::regclass
+        AND contype = 'p'
+    """).fetchone()
+
+    if pk and "routing_key" not in pk[0]:
+
+        db.execute("""
+            ALTER TABLE statistics
+            ADD COLUMN IF NOT EXISTS routing_key
+            TEXT NOT NULL DEFAULT 'Not shared'
+        """)
+
+        db.execute("""
+            ALTER TABLE statistics
+            DROP CONSTRAINT statistics_pkey
+        """)
+
+        db.execute("""
+            ALTER TABLE statistics
+            ADD PRIMARY KEY (
+                opened_hour,
+                device,
+                operating_system,
+                country,
+                region,
+                routing_key
+            )
+        """)
 
     db.execute("""
         DELETE FROM statistics
@@ -64,7 +106,7 @@ def initialize(db):
 
 
 # =====================================
-# DEVICE AND OS DETECTION
+# DEVICE DETECTION
 # =====================================
 
 def detect_device():
@@ -74,43 +116,86 @@ def detect_device():
     ).lower()
 
     if "ipad" in ua:
-        device = "Tablet"
-        system = "iPadOS"
+        return "Tablet", "iPadOS"
 
     elif "iphone" in ua:
-        device = "Phone"
-        system = "iOS"
+        return "Phone", "iOS"
 
     elif "android" in ua:
-
         device = (
             "Phone" if "mobile" in ua
             else "Tablet"
         )
-
-        system = "Android"
+        return device, "Android"
 
     elif "windows" in ua:
-        device = "Laptop / PC"
-        system = "Windows"
+        return "Laptop / PC", "Windows"
 
     elif "cros" in ua:
-        device = "Laptop / PC"
-        system = "ChromeOS"
+        return "Laptop / PC", "ChromeOS"
 
     elif "macintosh" in ua:
-        device = "Laptop / PC"
-        system = "macOS"
+        return "Laptop / PC", "macOS"
 
     elif "linux" in ua:
-        device = "Laptop / PC"
-        system = "Linux"
+        return "Laptop / PC", "Linux"
 
-    else:
-        device = "Unknown"
-        system = "Unknown"
+    return "Unknown", "Unknown"
 
-    return device, system
+
+# =====================================
+# APPROXIMATE LOCATION
+# =====================================
+
+def detect_location():
+
+    if not LOCATION_DB.is_file():
+
+        app.logger.warning(
+            "Location database missing: locations.mmdb"
+        )
+
+        return "Unknown", "Unknown"
+
+    ip = request.headers.get("CF-Connecting-IP")
+
+    if not ip:
+
+        app.logger.warning(
+            "Location lookup unavailable: missing header"
+        )
+
+        return "Unknown", "Unknown"
+
+    try:
+
+        import geoip2.database
+
+        with geoip2.database.Reader(
+            str(LOCATION_DB)
+        ) as reader:
+
+            result = reader.city(ip)
+
+            country = (
+                result.country.name or "Unknown"
+            )
+
+            region = (
+                result.subdivisions.most_specific.name
+                or "Unknown"
+            )
+
+            return country, region
+
+    except Exception as error:
+
+        app.logger.warning(
+            "Location lookup failed: %s",
+            type(error).__name__
+        )
+
+        return "Unknown", "Unknown"
 
 
 # =====================================
@@ -133,7 +218,7 @@ body {
 }
 
 .container {
-    max-width: 1150px;
+    max-width: 1400px;
     margin: auto;
 }
 
@@ -178,14 +263,37 @@ button:hover {
     background: #91ddff;
 }
 
-select {
+button:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+input[type="text"] {
     width: 100%;
-    padding: 12px;
+    max-width: 300px;
+    padding: 14px;
     background: #0b1120;
     color: white;
     border: 1px solid #40516a;
     border-radius: 8px;
-    margin: 8px 0 20px;
+    font-size: 18px;
+    text-transform: uppercase;
+}
+
+.choice {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 14px;
+    margin: 8px 8px 8px 0;
+    border: 1px solid #40516a;
+    border-radius: 9px;
+    cursor: pointer;
+}
+
+.choice:has(input:checked) {
+    background: #203d52;
+    border-color: #62c9ff;
 }
 
 table {
@@ -201,6 +309,7 @@ th, td {
 
 th {
     color: #62c9ff;
+    background: #202f46;
 }
 
 tr:hover {
@@ -229,95 +338,190 @@ small {
 
 @app.route("/")
 def home():
+
     session["form_token"] = secrets.token_hex(24)
+
     session["opened_hour"] = (
         datetime.now(timezone.utc)
         .replace(minute=0, second=0, microsecond=0)
         .isoformat()
     )
+
     return render_template_string("""
-    <!doctype html>
-    <html lang="en"><head><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>StatPulse</title>{{ style | safe }}
-    <style>
-      .choice {display:inline-flex;align-items:center;gap:8px; padding:14px;
-      margin:8px 8px 8px 0;border:1px solid #40516a;border-radius:9px;cursor:pointer;}
-      .choice:has(input:checked) {border-color:#62c9ff;background:#203d52;}
-      button:disabled {opacity:.45;cursor:not-allowed;}
-    </style></head><body><main class="container">
-      <div class="logo">STATPULSE</div>
-      <p class="subtitle">Visitor statistics</p>
-      <div class="card">
-        <h1>Ready?</h1>
-        <p>With your permission, we will use your IP address to estimate your country and region. We also count your device type, operating system and visit hour.</p>
-        <p>We do not save your IP address, GPS location, home address or Eircode in our analytics database. Grouped statistics are kept for 30 days.</p>
-        <form method="POST" action="/record" id="ready-form">
-          <input type="hidden" name="token" value="{{ token }}">
-          <fieldset style="border:0;padding:0;margin:0 0 20px">
-            <legend>Allow optional analytics?</legend>
-            <label class="choice"><input type="radio" name="consent" value="on" required>Yes, allow</label>
-            <label class="choice"><input type="radio" name="consent" value="no" required>No, thanks</label>
-          </fieldset>
-          <button type="submit" id="start">Start</button>
-          <p id="status" aria-live="polite"><small>Choose an option to continue.</small></p>
-        </form>
-        <small><a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a></small>
-      </div>
-    </main>
+
+    <!DOCTYPE html>
+    <html lang="en">
+
+    <head>
+        <title>StatPulse</title>
+
+        <meta name="viewport"
+              content="width=device-width, initial-scale=1">
+
+        {{ style | safe }}
+    </head>
+
+    <body>
+
+    <div class="container">
+
+        <div class="logo">STATPULSE</div>
+
+        <p class="subtitle">Visitor statistics</p>
+
+        <div class="card">
+
+            <h1>Ready?</h1>
+
+            <p>
+                With your permission, we will use your
+                IP address to estimate your country
+                and county or region.
+            </p>
+
+            <p>Optional information collected:</p>
+
+            <ul>
+                <li>Device type</li>
+                <li>Operating system</li>
+                <li>Visit date and hour</li>
+                <li>Estimated country</li>
+                <li>Estimated county or region</li>
+                <li>Eircode routing key, if provided</li>
+            </ul>
+
+            <p>
+                Statistics are grouped and kept for
+                30 days. Your full Eircode, home
+                address and IP address are not saved
+                in our analytics database.
+            </p>
+
+            <form method="POST" action="/record"
+                  id="ready-form">
+
+                <input type="hidden"
+                       name="token"
+                       value="{{ token }}">
+
+                <label class="choice">
+                    <input type="radio"
+                           name="consent"
+                           value="on"
+                           required>
+
+                    Yes, allow
+                </label>
+
+                <label class="choice">
+                    <input type="radio"
+                           name="consent"
+                           value="no"
+                           required>
+
+                    No, thanks
+                </label>
+
+                <div id="routing-section" hidden>
+
+                    <h3>Eircode routing key (optional)</h3>
+
+                    <input type="text"
+                           id="routing-key"
+                           name="routing_key"
+                           maxlength="3"
+                           placeholder="Example: R32"
+                           autocomplete="off"
+                           disabled>
+
+                    <p>
+                        <small>
+                            Enter only the first three
+                            characters, not your full
+                            Eircode.
+                        </small>
+                    </p>
+
+                </div>
+
+                <br><br>
+
+                <button type="submit"
+                        id="start"
+                        disabled>
+
+                    Start
+
+                </button>
+
+            </form>
+
+        </div>
+
+        <small>
+            <a href="https://db-ip.com"
+               rel="noreferrer">
+                IP Geolocation by DB-IP
+            </a>
+        </small>
+
+    </div>
+
     <script>
-      const form = document.getElementById('ready-form');
-      const start = document.getElementById('start');
-      const status = document.getElementById('status');
-      function updateChoice() {
-        const choice = form.querySelector('input[name="consent"]:checked');
-        start.disabled = !choice;
-        status.textContent = !choice ? 'Choose an option to continue.' :
-          choice.value === 'on' ? 'Analytics allowed. Press Start.' :
-          'Analytics declined. You can still press Start.';
-      }
-      form.addEventListener('change', updateChoice);
-      updateChoice();
-    </script></body></html>
+
+        const form =
+            document.getElementById("ready-form");
+
+        const start =
+            document.getElementById("start");
+
+        const section =
+            document.getElementById("routing-section");
+
+        const routing =
+            document.getElementById("routing-key");
+
+        function updateChoice() {
+
+            const choice = form.querySelector(
+                'input[name="consent"]:checked'
+            );
+
+            start.disabled = !choice;
+
+            const allowed =
+                choice && choice.value === "on";
+
+            section.hidden = !allowed;
+            routing.disabled = !allowed;
+
+            if (!allowed) {
+                routing.value = "";
+            }
+        }
+
+        form.addEventListener(
+            "change", updateChoice
+        );
+
+        updateChoice();
+
+    </script>
+
+    </body>
+    </html>
+
     """, style=STYLE, token=session["form_token"])
 
 
 # =====================================
-# RECORD ANONYMOUS STATISTICS
+# RECORD STATISTICS
 # =====================================
-
-def detect_location():
-    ip = request.headers.get("CF-Connecting-IP")
-
-    if not ip:
-        return "Unknown", "Unknown"
-
-    try:
-        import geoip2.database
-        with geoip2.database.Reader(
-            "locations.mmdb"
-        ) as reader:
-
-            result = reader.city(ip)
-
-            country = result.country.name or "Unknown"
-
-            region = (
-                result.subdivisions.most_specific.name
-                or "Unknown"
-            )
-
-            return country, region
-
-    except Exception:
-        return "Unknown", "Unknown"
-
 
 @app.route("/record", methods=["POST"])
 def record():
 
     expected = session.get("form_token", "")
-
     received = request.form.get("token", "")
 
     if not expected or not hmac.compare_digest(
@@ -326,19 +530,47 @@ def record():
         abort(400)
 
     consent = request.form.get("consent")
+
     if consent not in ("on", "no"):
         abort(400)
+
+    if consent == "no":
+
+        session.pop("form_token", None)
+        session.pop("opened_hour", None)
+
+        return redirect("/thanks")
+
+    routing_key = request.form.get(
+        "routing_key", ""
+    ).strip().upper()
+
+    # Only accept a three-character routing key.
+    # Never accept or store a full Eircode.
+
+    if routing_key:
+
+        if not re.fullmatch(
+            r"(?:[A-Z][0-9]{2}|D6W)",
+            routing_key
+        ):
+            return (
+                "Enter only a three-character "
+                "routing key, such as R32.",
+                400
+            )
+
+    else:
+        routing_key = "Not shared"
 
     opened = session.pop("opened_hour", None)
     session.pop("form_token", None)
 
-    if consent == "no":
-        return redirect("/thanks")
-
     if not opened:
         abort(400)
 
-    opened = datetime.fromisoformat(opened) 
+    opened = datetime.fromisoformat(opened)
+
     device, system = detect_device()
     country, region = detect_location()
 
@@ -347,75 +579,168 @@ def record():
         initialize(db)
 
         db.execute("""
+
             INSERT INTO statistics (
                 opened_hour,
                 device,
                 operating_system,
                 country,
                 region,
+                routing_key,
                 visits
             )
 
-            VALUES (%s, %s, %s, %s, %s, 1)
+            VALUES (%s, %s, %s, %s, %s, %s, 1)
 
             ON CONFLICT (
                 opened_hour,
                 device,
                 operating_system,
                 country,
-                region
+                region,
+                routing_key
             )
 
             DO UPDATE SET
                 visits = statistics.visits + 1
+
         """, (
             opened,
             device,
             system,
             country,
-            region
+            region,
+            routing_key
         ))
 
-    return result_page(country=country, region=region, device=device, system=system, saved=True)
+    return result_page(
+        country=country,
+        region=region,
+        routing_key=routing_key,
+        device=device,
+        system=system,
+        saved=True
+    )
 
+
+# =====================================
+# RESULTS PAGE
+# =====================================
 
 @app.route("/thanks")
 def thanks():
     return result_page()
 
 
-def result_page(country=None, region=None, device=None, system=None, saved=False):
+def result_page(
+    country=None,
+    region=None,
+    routing_key=None,
+    device=None,
+    system=None,
+    saved=False
+):
+
     return render_template_string("""
-    <!doctype html><html lang="en"><head><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>StatPulse | Results</title>{{ style | safe }}</head><body>
-    <main class="container">
-      <div class="logo">STATPULSE</div>
-      <div class="card">
-        <h1>You're ready!</h1>
-        {% if saved %}
-          <p>Your visit was counted in grouped statistics.</p>
-          <p><strong>Estimated country:</strong> {{ country }}</p>
-          <p><strong>Estimated county / region:</strong> {{ region }}</p>
-          <p><strong>Device:</strong> {{ device }}</p>
-          <p><strong>Operating system:</strong> {{ system }}</p>
-          <small>Location estimates can be inaccurate. <a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a></small>
-        {% else %}
-          <p>No analytics were recorded by this visit flow.</p>
-        {% endif %}
-      </div>
-      <div class="card">
-        <h2>Find your Eircode privately</h2>
-        <p>An IP address cannot reliably identify your property's Eircode. Use the official Eircode Finder to look up your own address. StatPulse does not receive your search or Eircode.</p>
-        <a href="https://finder.eircode.ie/" target="_blank" rel="noopener noreferrer">Open Eircode Finder</a>
-      </div>
-      <a href="/">Return home</a>
-    </main></body></html>
-    """, style=STYLE, country=country, region=region, device=device, system=system, saved=saved)
+
+    <!DOCTYPE html>
+    <html>
+
+    <head>
+        <title>StatPulse | Results</title>
+
+        <meta name="viewport"
+              content="width=device-width, initial-scale=1">
+
+        {{ style | safe }}
+    </head>
+
+    <body>
+
+    <div class="container">
+
+        <div class="logo">STATPULSE</div>
+
+        <div class="card">
+
+            <h1>You're ready!</h1>
+
+            {% if saved %}
+
+                <p>Your visit was counted.</p>
+
+                <p><strong>Device:</strong>
+                    {{ device }}</p>
+
+                <p><strong>Operating system:</strong>
+                    {{ system }}</p>
+
+                <p><strong>Estimated country:</strong>
+                    {{ country }}</p>
+
+                <p><strong>Estimated county:</strong>
+                    {{ region }}</p>
+
+                <p><strong>Eircode routing key:</strong>
+                    {{ routing_key }}</p>
+
+            {% else %}
+
+                <p>No analytics were recorded.</p>
+
+            {% endif %}
+
+        </div>
+
+        <div class="card">
+
+            <h2>Find your Eircode privately</h2>
+
+            <p>
+                You can look up your own Eircode
+                using the official Eircode Finder.
+                StatPulse does not receive your search.
+            </p>
+
+            <a href="https://finder.eircode.ie/"
+               target="_blank"
+               rel="noopener noreferrer">
+
+                Open Eircode Finder
+
+            </a>
+
+        </div>
+
+        <a href="/">Return home</a>
+
+        <p>
+            <small>
+                <a href="https://db-ip.com"
+                   rel="noreferrer">
+                    IP Geolocation by DB-IP
+                </a>
+            </small>
+        </p>
+
+    </div>
+
+    </body>
+    </html>
+
+    """,
+        style=STYLE,
+        country=country,
+        region=region,
+        routing_key=routing_key,
+        device=device,
+        system=system,
+        saved=saved
+    )
 
 
 # =====================================
-# PASSWORD-PROTECTED ADMIN PANEL
+# ADMIN DASHBOARD
 # =====================================
 
 @app.route("/admin")
@@ -448,17 +773,21 @@ def admin():
         initialize(db)
 
         total = db.execute("""
+
             SELECT COALESCE(SUM(visits), 0)
             FROM statistics
+
         """).fetchone()[0]
 
         rows = db.execute("""
+
             SELECT
                 device,
                 opened_hour,
                 operating_system,
                 country,
                 region,
+                routing_key,
                 visits
 
             FROM statistics
@@ -467,12 +796,39 @@ def admin():
 
             ORDER BY opened_hour DESC
 
-            LIMIT 1000
+        """).fetchall()
+
+        # Include smaller groups in the same table,
+        # without exposing individual location details.
+
+        other_rows = db.execute("""
+
+            SELECT
+                device,
+                operating_system,
+                SUM(visits)
+
+            FROM statistics
+
+            WHERE visits < 5
+
+            GROUP BY device, operating_system
+
+            ORDER BY SUM(visits) DESC
+
         """).fetchall()
 
     records = []
 
-    for device, opened, system, country, region, count in rows:
+    for (
+        device,
+        opened,
+        system,
+        country,
+        region,
+        routing_key,
+        count
+    ) in rows:
 
         local = opened.astimezone(DUBLIN)
 
@@ -483,109 +839,143 @@ def admin():
             "system": system,
             "country": country,
             "region": region,
+            "routing_key": routing_key,
             "count": count
         })
 
-    return render_template_string(
-        """
-        <!DOCTYPE html>
-        <html>
+    for device, system, count in other_rows:
 
-        <head>
+        records.append({
+            "device": device,
+            "time": "—",
+            "date": "—",
+            "system": system,
+            "country": "Grouped",
+            "region": "Grouped",
+            "routing_key": "Grouped",
+            "count": count
+        })
 
-            <title>StatPulse Admin</title>
+    return render_template_string("""
 
-            <meta name="viewport"
-                  content="width=device-width, initial-scale=1">
+    <!DOCTYPE html>
+    <html>
 
-            <meta http-equiv="refresh" content="30">
+    <head>
 
-            {{ style | safe }}
+        <title>StatPulse Admin</title>
 
-        </head>
+        <meta name="viewport"
+              content="width=device-width, initial-scale=1">
 
-        <body>
-        <div class="container">
+        <meta http-equiv="refresh" content="30">
 
-            <div class="logo">STATPULSE ADMIN</div>
+        {{ style | safe }}
 
-            <p class="subtitle">
-                Visitor analytics dashboard
-            </p>
+    </head>
 
-            <div class="card">
+    <body>
 
-                <small>RECORDED VISITS</small>
+    <div class="container">
 
-                <div class="number">{{ total }}</div>
+        <div class="logo">STATPULSE ADMIN</div>
 
-                <p>Automatic refresh: every 30 seconds</p>
+        <p class="subtitle">
+            Visitor analytics dashboard
+        </p>
 
-            </div>
+        <div class="card">
 
-            <div class="card table-wrap">
+            <small>RECORDED VISITS</small>
 
-                <h2>Visitor Statistics</h2>
+            <div class="number">{{ total }}</div>
 
-                <table>
-
-                    <tr>
-                        <th>Device</th>
-                        <th>Time</th>
-                        <th>Date</th>
-                        <th>OS</th>
-                        <th>Country</th>
-                        <th>County / Region</th>
-                        <th>Visits</th>
-                    </tr>
-
-                    {% for row in records %}
-
-                    <tr>
-
-                        <td>{{ row.device }}</td>
-                        <td>{{ row.time }}</td>
-                        <td>{{ row.date }}</td>
-                        <td>{{ row.system }}</td>
-                        <td>{{ row.country }}</td>
-                        <td>{{ row.region }}</td>
-                        <td>{{ row.count }}</td>
-
-                    </tr>
-
-                    {% endfor %}
-
-                </table>
-
-                {% if not records %}
-
-                    <p>No grouped statistics yet.</p>
-
-                {% endif %}
-
-                <small>
-                    Times are displayed in Irish time.
-                    Location groups appear after five
-                    consenting visits in the same category.
-                </small>
-
-            </div>
-
-            <button onclick="location.reload()">
-                Refresh dashboard
-            </button>
-            <p><small><a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a></small></p>
+            <p>Automatic refresh: every 30 seconds</p>
 
         </div>
-        </body>
-        </html>
-        """,
 
+        <div class="card table-wrap">
+
+            <h2>Visitor Statistics</h2>
+
+            <table>
+
+                <tr>
+                    <th>Device</th>
+                    <th>Time</th>
+                    <th>Date</th>
+                    <th>OS</th>
+                    <th>Country</th>
+                    <th>County / Region</th>
+                    <th>Eircode Routing Key</th>
+                    <th>Visits</th>
+                </tr>
+
+                {% for row in records %}
+
+                <tr>
+
+                    <td>{{ row.device }}</td>
+                    <td>{{ row.time }}</td>
+                    <td>{{ row.date }}</td>
+                    <td>{{ row.system }}</td>
+                    <td>{{ row.country }}</td>
+                    <td>{{ row.region }}</td>
+                    <td>{{ row.routing_key }}</td>
+                    <td>{{ row.count }}</td>
+
+                </tr>
+
+                {% endfor %}
+
+            </table>
+
+            {% if not records %}
+
+                <p>No statistics recorded yet.</p>
+
+            {% endif %}
+
+            <br>
+
+            <small>
+                Times are displayed in Irish time.
+                Smaller groups display device and OS
+                totals without location details.
+                Detailed groups require five matching
+                consenting visits.
+            </small>
+
+        </div>
+
+        <button onclick="location.reload()">
+            Refresh dashboard
+        </button>
+
+        <p>
+            <small>
+                <a href="https://db-ip.com"
+                   rel="noreferrer">
+                    IP Geolocation by DB-IP
+                </a>
+            </small>
+        </p>
+
+    </div>
+
+    </body>
+    </html>
+
+    """,
         style=STYLE,
         total=total,
         records=records
     )
 
+
+# =====================================
+# SECURITY
+# =====================================
 
 @app.after_request
 def security_headers(response):
