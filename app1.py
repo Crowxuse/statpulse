@@ -805,6 +805,7 @@ def admin():
 
             SELECT
                 device,
+                opened_hour,
                 operating_system,
                 SUM(visits)
 
@@ -812,9 +813,10 @@ def admin():
 
             WHERE visits < 5
 
-            GROUP BY device, operating_system
+            GROUP BY device, opened_hour,
+                     operating_system
 
-            ORDER BY SUM(visits) DESC
+            ORDER BY opened_hour DESC
 
         """).fetchall()
 
@@ -843,16 +845,18 @@ def admin():
             "count": count
         })
 
-    for device, system, count in other_rows:
+    for device, opened, system, count in other_rows:
+
+        local = opened.astimezone(DUBLIN)
 
         records.append({
             "device": device,
-            "time": "—",
-            "date": "—",
+            "time": local.strftime("%H:%M"),
+            "date": local.strftime("%d/%m/%Y"),
             "system": system,
-            "country": "Grouped",
-            "region": "Grouped",
-            "routing_key": "Grouped",
+            "country": "Withheld",
+            "region": "Withheld",
+            "routing_key": "Withheld",
             "count": count
         })
 
